@@ -6,6 +6,8 @@
 
 <p align="center">A tool of <a href="https://github.com/fatihacan1/dispatch-app">Dispatch</a> · Windows · Rust · MCP</p>
 
+![An agent fills in an order form with Bellyflop, reading a short text list instead of screenshots](assets/demo.gif)
+
 Bellyflop is a small MCP server (one 540 KB exe) that lets an agent use a Windows computer: open apps, click, type, read windows. Most computer-use agents send the model a screenshot at every step, and a 30-step job burns hundreds of thousands of tokens. Bellyflop reads the window in front through Windows UI Automation and gives the model a short numbered list instead:
 
 ```
