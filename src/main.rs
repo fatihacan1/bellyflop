@@ -2,12 +2,16 @@
 //! of elements instead of screenshots, reports only what changed after each action, and
 //! moves a visible pointer you can take back at any moment.
 
-mod cursor;
-mod input;
-mod overlay;
+#[cfg_attr(target_os = "macos", path = "mac/cursor.rs")] mod cursor;
+mod goggles;
+#[cfg_attr(target_os = "macos", path = "mac/input.rs")] mod input;
+#[cfg_attr(target_os = "macos", path = "mac/ocr.rs")] mod ocr;
+#[cfg_attr(target_os = "macos", path = "mac/overlay.rs")] mod overlay;
+mod plat;
 mod settings;
-mod uia;
-mod win;
+#[cfg_attr(target_os = "macos", path = "mac/uia.rs")] mod uia;
+#[cfg_attr(target_os = "macos", path = "mac/win.rs")] mod win;
+#[cfg(target_os = "macos")] mod mac;
 
 use std::io::{BufRead, Write};
 use std::sync::atomic::Ordering;
@@ -16,22 +20,22 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use serde_json::{Value, json};
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use plat::{HWND, POINT, RECT};
 
 use uia::{Res, Snapshot, Uia};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const INSTRUCTIONS: &str = "Bellyflop controls this Windows computer for the user. It shows the screen as a numbered list of elements (buttons, fields, menu items, list items) read from Windows itself, not as pictures, so it is exact and cheap.\n\
-How to work:\n\
-1. Call look first. Act on elements by their [number] with click, type, scroll. Numbers stay the same for the same element between calls.\n\
-2. Every action answers with only what changed: '+' new, '-' gone, '~' changed, or '(no visible change)'. Read it to confirm the action worked before the next step. If a new window came to the front you get its full list.\n\
-3. Prefer the fastest sure path: open apps with open, use keyboard shortcuts with key (ctrl+s, ctrl+l, alt+f4, win+r), type into fields with type.\n\
-4. Use see only when the list lacks what you need (a canvas, a game, an image, unlabeled icons), with a precise question. Crop it to an element with id when you can.\n\
-5. Before anything that cannot be undone or that reaches other people (deleting files, sending messages or email, buying, submitting forms, changing account or security settings), ask the user first.\n\
-6. If a call answers PAUSED, the user used the mouse or keyboard and has let go: call look, check, and carry on. If it answers STOPPED, the user pressed Esc: stop and wait for the user. Do not repeat the action.\n\
-Elements shown as '(no label)' have no name; call see with their id if you need to know what they are.\n\
-When the user set Bellyflop to use a helper agent, call task with the whole job in one message instead (what to do and what to report back); a cheaper model does the steps and answers with the result.";
+// Kept short: the server instructions reach every session in full, tool descriptions load only when an agent uses the tools.
+const INSTRUCTIONS: &str = "Bellyflop controls this Windows computer for the user. Call look first: its description says how to work. Before anything that cannot be undone or that reaches other people (deleting files, sending messages or email, buying, submitting forms, changing account or security settings), ask the user first.";
+
+const LOOK: &str = "Read the window in front as a numbered list of elements (buttons, fields, menu items, list items) read from Windows itself, not a picture: exact and cheap. Call this first, and whenever you are unsure what is on screen. \
+How to work: act on elements by their [number] with click, type, scroll; numbers stay the same for the same element. Every action answers with only what changed ('+' new, '-' gone, '~' changed, or '(no visible change)'): read it before the next step. \
+Prefer the fastest sure path: open apps with open, shortcuts with key (ctrl+l, alt+f4, win+r), fields with type. When you know the next few steps, send them in one do call. \
+To reach something off screen (further down a page, deep in a long list), call look with find: 'its words', then click its number: Bellyflop scrolls to it. \
+In a browser only the page and the address bar are listed; all: true adds tabs, bookmarks and toolbar buttons. \
+Use see only when the list lacks what you need (a canvas, an image, icons marked '(no label)'), with a precise question. \
+PAUSED means the user used the mouse or keyboard and let go: look, check, carry on. STOPPED means stop and wait for the user; do not repeat the action.";
 
 struct Shot { area: RECT, w: u32, h: u32 }
 
@@ -40,6 +44,11 @@ struct Agent {
     last: Option<Snapshot>,
     wins: Vec<HWND>,
     shot: Option<Shot>,
+    /// look with all: true lists a browser's tabs and toolbars too
+    all: bool,
+    /// elements found with look find (often off screen), so they can be clicked by number
+    found: std::collections::HashMap<u32, uia::Node>,
+    goggles: goggles::Finder,
 }
 
 fn label_of(line: &str) -> String {
@@ -64,10 +73,23 @@ fn matching_window(app: &str) -> Option<HWND> {
     })
 }
 
+/// Below this many elements a window draws its own interface and the list cannot show what happens in it.
+const BLIND: usize = 15;
+const BLIND_NOTE: &str = "(this window draws its own interface: only its text is read (ocr), so a change without text (an icon, a highlight, a 3D view) does not show here; check with see when it matters)";
+const BLIND_FIRST: &str = "Note: this app draws its own interface, so Windows lists almost nothing. Items marked ocr were read from its picture (text only): click them by number like any other. Icons without text are not listed: use see for those (it gives x,y).";
+
+const GOGGLES_NOTE: &str = "(this window draws its own interface: its controls and text are read from the picture, so a highlight or a change in a 3D view or canvas does not show here; check with see when it matters)";
+const GOGGLES_FIRST: &str = "Note: this app draws its own interface. Its controls were found in its picture by a small model and named by the text on them, so a few can be wrong or missing. Click any of them by number. Those without a label show their place in the window (x,y): call see with an id to learn what one is.";
+
+/// Browsers whose page Windows lists in full: Bellyflop shows only the page there.
+fn is_browser(exe: &str) -> bool {
+    matches!(exe.to_ascii_lowercase().as_str(), "chrome.exe" | "msedge.exe" | "brave.exe" | "vivaldi.exe" | "opera.exe" | "firefox.exe" | "arc.exe")
+}
+
 fn center(r: &RECT) -> POINT { POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 } }
 
 impl Agent {
-    fn new() -> Res<Self> { Ok(Agent { uia: Uia::new()?, last: None, wins: vec![], shot: None }) }
+    fn new() -> Res<Self> { Ok(Agent { uia: Uia::new()?, last: None, wins: vec![], shot: None, all: false, found: std::collections::HashMap::new(), goggles: goggles::Finder::default() }) }
 
     /// Reads the screen. With a baseline of the same window, answers with the changes.
     fn observe(&mut self, full: bool, settle: bool) -> Res<String> {
@@ -76,14 +98,66 @@ impl Agent {
         let mut waited = false;
         loop {
             let fg = win::foreground();
+            // a window in front but parked off every monitor (a link opened in a hidden browser window): show it
+            if win::off_screen(fg) && win::bring_on_screen(fg) { sleep(Duration::from_millis(400)); }
             let roots = win::roots();
+            self.uia.browser = !self.all && is_browser(&win::exe(fg));
             if roots.is_empty() { self.last = None; return Ok("No window is in front (desktop).".into()); }
             let mut snap = self.uia.snapshot(&roots, win::header(fg))?;
-            if snap.nodes.len() < 8 && !waited {
+            if settle && self.uia.browser {
+                // a page keeps changing while it loads: wait until two reads agree (at most ~3 s)
+                let t0 = Instant::now();
+                while t0.elapsed() < Duration::from_millis(2500) {
+                    sleep(Duration::from_millis(300));
+                    let again = self.uia.snapshot(&win::roots(), win::header(win::foreground()))?;
+                    let same = again.nodes.len() == snap.nodes.len() && again.header == snap.header;
+                    snap = again;
+                    if same { break; }
+                }
+            }
+            if snap.nodes.len() < 8 && !waited && win::class(fg).starts_with("Chrome_WidgetWin") {
                 // Chromium and Electron switch accessibility on after the first read
                 waited = true;
                 sleep(Duration::from_millis(450));
                 continue;
+            }
+            let mut seen = false;
+            if !self.uia.browser && snap.nodes.len() < BLIND {
+                // the app draws itself: read its text from the picture (free, offline, a fraction of a second)
+                let vs = win::virtual_screen();
+                let r = win::rect(fg);
+                let area = RECT { left: r.left.max(vs.left), top: r.top.max(vs.top), right: r.right.min(vs.right), bottom: r.bottom.min(vs.bottom) };
+                let t0 = Instant::now();
+                let shot = win::grab(area);
+                // goggles, when the user turned it on: where the controls are (the text alone misses every icon)
+                let mode = settings::get().goggles;
+                let controls = match &shot {
+                    Ok((px, w, h)) if mode != settings::Goggles::Off => {
+                        let r = self.goggles.find(px, *w, *h, mode);
+                        if let Ok(f) = &r { settings::log(&format!("goggles {w}x{h} on the {}: {} boxes in {} ms", if self.goggles.on_gpu() { "graphics card" } else { "processor" }, f.len(), t0.elapsed().as_millis())); }
+                        Some(r)
+                    }
+                    _ => { self.goggles.rest(); None }
+                };
+                let t0 = Instant::now();
+                let mut items = shot.map(|(px, w, h)| ocr::read(px, w, h, area)).unwrap_or_default();
+                let all = items.len();
+                // text of another window lying over this one is not this window's
+                items.retain(|i| win::shows(fg, center(&i.rect)));
+                settings::log(&format!("ocr {}x{}: {} items ({} under other windows) in {} ms", area.right - area.left, area.bottom - area.top, items.len(), all - items.len(), t0.elapsed().as_millis()));
+                match controls {
+                    Some(Ok(found)) => {
+                        let (mut controls, texts) = goggles::label(found, area, items);
+                        controls.retain(|c| win::shows(fg, center(&c.rect)));
+                        let old = self.last.as_ref().filter(|o| o.hwnd == snap.hwnd);
+                        self.uia.add_controls(&mut snap, old, controls, texts);
+                        seen = true;
+                    }
+                    other => {
+                        self.uia.add_text(&mut snap, items.into_iter().map(|i| (i.text, i.rect)).collect());
+                        if let Some(Err(e)) = other { snap.notes.push(format!("(goggles is on but did not run: {e})")); }
+                    }
+                }
             }
             let same = !full && self.last.as_ref().map(|o| o.hwnd == snap.hwnd).unwrap_or(false);
             let text = if same {
@@ -96,13 +170,18 @@ impl Agent {
                         sleep(Duration::from_millis(700));
                         continue;
                     }
+                    // A window that shows Windows almost nothing (Blender, games, canvases) cannot report changes in a
+                    // list: saying 'no visible change' there made agents think their typing failed.
+                    Some(d) if d.starts_with("(no visible change)") && (snap.drawn || snap.nodes.len() < BLIND) => format!("{}\n{}", snap.header, if seen { GOGGLES_NOTE } else { BLIND_NOTE }),
                     Some(d) => format!("{}\n{}", snap.header, d),
                     None => format!("Most of the window changed. Current list:\n{}", snap.render()),
                 }
             } else if !full && self.last.is_some() {
                 format!("A different window is in front now:\n{}", snap.render())
             } else {
-                snap.render()
+                let mut t = snap.render();
+                if snap.drawn || snap.nodes.len() < BLIND { t.push_str("\n"); t.push_str(if seen { GOGGLES_FIRST } else { BLIND_FIRST }); }
+                t
             };
             self.last = Some(snap);
             return Ok(text);
@@ -117,7 +196,9 @@ impl Agent {
             settings::log(&format!("stopped before \"{status}\": the user closed the pill"));
             return Ok("STOPPED: the user closed Bellyflop's bar to end this job. Stop now, tell the user, and wait for new instructions.".into());
         }
-        overlay::TOUCH.store(settings::get().touch, Ordering::SeqCst);
+        let st = settings::get();
+        overlay::TOUCH.store(st.touch, Ordering::SeqCst);
+        overlay::TALK.store(st.talk_key, Ordering::SeqCst);
         if settings::get().touch == 0 { if let Some(r) = self.hands_off(status) { return Ok(r); } }
         // one step at a time across every agent using this computer
         let Some(_screen) = settings::lock_screen(Duration::from_secs(25)) else {
@@ -186,11 +267,54 @@ impl Agent {
         out
     }
 
+    /// An element from the last list, or one found with look find.
+    fn node(&self, id: u32) -> Option<&uia::Node> {
+        self.last.as_ref().and_then(|s| s.get(id)).or_else(|| self.found.get(&id))
+    }
+
     fn node_rect(&mut self, id: u32) -> Res<(RECT, String)> {
-        let last = self.last.as_ref().ok_or("Call look first.")?;
-        let node = last.get(id).ok_or_else(|| format!("There is no [{id}] in the current list. Call look to see the screen again."))?;
-        let rect = self.uia.current_rect(&node.elem).ok_or_else(|| format!("[{id}] is no longer on screen. Call look."))?;
+        if self.last.is_none() && self.found.is_empty() { return Err("Call look first.".into()); }
+        let node = self.node(id).cloned().ok_or_else(|| format!("There is no [{id}] in the current list. Call look to see the screen again."))?;
+        if node.ocr { return Ok((node.rect, node.line.clone())); }
+        let mut rect = self.uia.current_rect(&node.elem).ok_or_else(|| format!("[{id}] is no longer on screen. Call look."))?;
+        // further down a page or a long list: let the app scroll it into view, like a person would
+        let w = win::rect(win::foreground());
+        let outside = rect.bottom <= w.top || rect.top >= w.bottom || rect.right <= w.left || rect.left >= w.right;
+        if (outside || self.uia.offscreen(&node.elem)) && self.uia.scroll_into_view(&node.elem) {
+            overlay::status(&format!("Scrolling to “{}”", short(&label_of(&node.line), 40)));
+            sleep(Duration::from_millis(450));
+            rect = self.uia.current_rect(&node.elem).ok_or_else(|| format!("[{id}] is no longer on screen. Call look."))?;
+        }
         Ok((rect, node.line.clone()))
+    }
+
+    /// look with find: what matches the words anywhere in the window, on screen or not.
+    fn find(&mut self, q: &str) -> Res<Value> {
+        let q = q.trim().to_lowercase();
+        if q.is_empty() { return Err("find needs words to look for".into()); }
+        let fg = win::foreground();
+        let roots = win::roots();
+        if roots.is_empty() { return Ok(text("No window is in front (desktop).".into())); }
+        self.uia.browser = is_browser(&win::exe(fg));
+        self.uia.find = Some(q.clone());
+        let mut snap = self.uia.snapshot(&roots, win::header(fg));
+        // Chromium and Electron switch accessibility on only after the first read: a page can look empty once
+        if matches!(&snap, Ok(sn) if sn.nodes.is_empty()) && win::class(fg).starts_with("Chrome_WidgetWin") {
+            sleep(Duration::from_millis(600));
+            snap = self.uia.snapshot(&roots, win::header(fg));
+        }
+        self.uia.find = None;
+        let snap = snap?;
+        if snap.nodes.is_empty() {
+            return Ok(text(format!("{}\nNothing in this window matches \"{q}\". Try other words, or look to see the screen.", snap.header)));
+        }
+        let mut s = format!("{}\nMatches for \"{q}\" (click by number; off-screen ones are scrolled into view first):\n", snap.header);
+        for n in &snap.nodes {
+            s.push_str(&format!("[{}] {}\n", n.id, n.line));
+            self.found.insert(n.id, n.clone());
+        }
+        if snap.nodes.len() >= 40 { s.push_str("(more matches: use more exact words)\n"); }
+        Ok(text(s))
     }
 
     /// A point inside the element that really lands on it (not on something covering it).
@@ -200,7 +324,9 @@ impl Agent {
         if r.right <= r.left || r.bottom <= r.top { return Err(format!("[{id}] is outside the screen. Scroll to it first.")); }
         let c = center(&r);
         let candidates = [c, POINT { x: r.left + ((r.right - r.left) / 5).min(14), y: c.y }, POINT { x: c.x, y: r.top + (r.bottom - r.top) / 3 }];
-        let node = self.last.as_ref().and_then(|s| s.get(id)).ok_or("gone")?;
+        let node = self.last.as_ref().and_then(|s| s.get(id)).or_else(|| self.found.get(&id)).ok_or("gone")?;
+        // text read from the picture has no element of its own to test against
+        if node.ocr { return Ok(c); }
         let mut blocker = String::new();
         for p in candidates {
             match self.uia.hits(node, p) {
@@ -257,12 +383,12 @@ impl Agent {
                 sleep(Duration::from_millis(120));
             }
             if step.is_ok() && clear {
-                step = input::combo(&[0x11, 0x41]).and_then(|_| input::combo(&[0x2E]));
+                step = input::combo(input::SELECT_ALL).and_then(|_| input::combo(input::DELETE));
             }
             // no field given: like key, the text goes over the window in front (apps such as Blender type into the
             // panel under the mouse)
             let away = target.is_none() && input::ghost();
-            let write = || { input::type_text(&t)?; if enter { sleep(Duration::from_millis(80)); input::combo(&[0x0D])?; } Ok(()) };
+            let write = || { input::type_text(&t)?; if enter { sleep(Duration::from_millis(80)); input::combo(input::ENTER)?; } Ok(()) };
             if step.is_ok() { step = if away { input::visit_slow(at.unwrap_or_else(|| center(&win::rect(win::foreground()))), write) } else { write() }; }
             Ok(step)
         })?;
@@ -270,7 +396,7 @@ impl Agent {
         // check that every character arrived; fix the field when it can be written directly
         let mut note = String::new();
         if let Some(id) = args["id"].as_u64() {
-            let el = self.last.as_ref().and_then(|s| s.get(id as u32)).map(|n| n.elem.clone());
+            let el = self.node(id as u32).filter(|n| !n.ocr).map(|n| n.elem.clone());
             if let Some(el) = el {
                 if let Some(v) = self.uia.value(&el) {
                     let norm = |s: &str| s.split_whitespace().collect::<String>();
@@ -346,7 +472,7 @@ impl Agent {
         let fg = win::foreground();
         let mut s = String::from("Open windows (front to back):\n");
         for (i, h) in self.wins.iter().enumerate() {
-            s.push_str(&format!("[w{}] \"{}\" ({}){}\n", i + 1, short(&win::title(*h), 80), win::exe(*h), if *h == fg { " in front" } else { "" }));
+            s.push_str(&format!("[w{}] \"{}\" ({}){}{}\n", i + 1, short(&win::title(*h), 80), win::exe(*h), if *h == fg { " in front" } else { "" }, if win::off_screen(*h) { " (off screen: focus moves it onto the screen)" } else { "" }));
         }
         Ok(text(s))
     }
@@ -363,8 +489,11 @@ impl Agent {
         let name = win::title(h);
         overlay::status(&format!("Switching to “{}”", short(&name, 40)));
         if !win::focus(h) { return Err(format!("Windows did not let me bring '{name}' to the front.")); }
-        sleep(Duration::from_millis(250));
-        Ok(text(self.observe(true, false)?))
+        // a window parked off every monitor cannot be clicked, scrolled or seen: put it where it can
+        let moved = win::off_screen(h) && win::bring_on_screen(h);
+        sleep(Duration::from_millis(if moved { 450 } else { 250 }));
+        let list = self.observe(true, false)?;
+        Ok(text(if moved { format!("(This window was outside the screen; Bellyflop moved it onto the screen.)\n{list}") } else { list }))
     }
 
     fn open(&mut self, args: &Value) -> Res<Value> {
@@ -375,7 +504,7 @@ impl Agent {
         let r = self.act(&label, |_| {
             if shelled { return Ok(Ok(())); }
             // not a known program name: search for it in Start, like a person would
-            Ok(input::combo(&[0x5B]).and_then(|_| { sleep(Duration::from_millis(900)); input::type_text(&app) }).and_then(|_| { sleep(Duration::from_millis(1300)); input::combo(&[0x0D]) }))
+            Ok(input::combo(input::SEARCH).and_then(|_| { sleep(Duration::from_millis(900)); input::type_text(&app) }).and_then(|_| { sleep(Duration::from_millis(1300)); input::combo(input::ENTER) }))
         })?;
         if r.starts_with("STOPPED") || r.starts_with("BUSY") { return Ok(text(r)); }
         let t = Instant::now();
@@ -396,10 +525,9 @@ impl Agent {
 
     fn read(&mut self, args: &Value) -> Res<Value> {
         let id = args["id"].as_u64().ok_or("id is required")? as u32;
-        let last = self.last.as_ref().ok_or("Call look first.")?;
-        let node = last.get(id).ok_or_else(|| format!("There is no [{id}] in the current list."))?;
+        let node = self.node(id).ok_or_else(|| format!("There is no [{id}] in the current list. Call look first."))?;
         let max = args["max_chars"].as_u64().unwrap_or(6000).clamp(100, 50_000) as usize;
-        let t = self.uia.read(&node.elem, max);
+        let t = if node.ocr { label_of(&node.line) } else { self.uia.read(&node.elem, max) };
         Ok(text(if t.is_empty() { "(empty)".into() } else { t }))
     }
 
@@ -437,11 +565,55 @@ impl Agent {
         ]}))
     }
 
+    /// Several steps in one call, so the model does not wait for an answer between steps it already knows. Ids are
+    /// the ones from the list the model last read (an element keeps its number). Stops at the first step that fails or
+    /// is stopped; answers once, with what changed since before the first step.
+    fn batch(&mut self, args: &Value) -> Res<Value> {
+        let steps = args["steps"].as_array().cloned().unwrap_or_default();
+        if steps.is_empty() { return Err("do needs steps, e.g. [{\"tool\":\"click\",\"id\":5},{\"tool\":\"type\",\"id\":9,\"text\":\"hello\",\"enter\":true}]".into()); }
+        if steps.len() > 15 { return Err("at most 15 steps in one do; split the rest into another call".into()); }
+        let before = self.last.clone();
+        let mut done: Vec<String> = vec![];
+        for (i, st) in steps.iter().enumerate() {
+            let name = st["tool"].as_str().unwrap_or("");
+            if !matches!(name, "click" | "type" | "key" | "scroll" | "drag" | "focus" | "open" | "wait") {
+                return Err(format!("step {}: '{name}' cannot be a step here (use click, type, key, scroll, drag, focus, open or wait); nothing was done", i + 1));
+            }
+            let mut brief = st.clone();
+            if let Some(o) = brief.as_object_mut() { o.remove("tool"); }
+            let brief = format!("{name} {}", short(&brief.to_string(), 50));
+            let out = match self.call(name, st) {
+                Ok(v) => v["content"][0]["text"].as_str().unwrap_or("").to_string(),
+                Err(e) => {
+                    let now = self.since(before)?;
+                    let ok = if done.is_empty() { "nothing".to_string() } else { done.join(", ") };
+                    return Ok(text(format!("Step {} ({brief}) failed: {e}\nThe steps after it were skipped. Done before it: {ok}.\n{now}", i + 1)));
+                }
+            };
+            if out.starts_with("STOPPED") || out.starts_with("BUSY") || out.starts_with("PAUSED") {
+                return Ok(text(format!("Step {} ({brief}) was interrupted; the steps after it were skipped.\n{out}", i + 1)));
+            }
+            done.push(brief);
+        }
+        let now = self.since(before)?;
+        Ok(text(format!("Done {} steps: {}.\n{now}", done.len(), done.join("; "))))
+    }
+
+    /// What changed on screen since an earlier list (the whole list when the window is a different one).
+    fn since(&mut self, before: Option<uia::Snapshot>) -> Res<String> {
+        self.last = before;
+        self.observe(false, false)
+    }
+
     fn call(&mut self, name: &str, args: &Value) -> Res<Value> {
         match name {
             "look" => {
                 if let Some(wn) = args["window"].as_str() { return self.focus(&json!({ "window": wn })); }
-                Ok(text(self.observe(true, false)?))
+                if let Some(q) = args["find"].as_str() { return self.find(q); }
+                self.all = args["all"].as_bool().unwrap_or(false);
+                let r = self.observe(true, false);
+                self.all = false;
+                Ok(text(r?))
             }
             "click" => self.click(args),
             "type" => self.type_(args),
@@ -453,6 +625,7 @@ impl Agent {
             "open" => self.open(args),
             "read" => self.read(args),
             "see" | "screenshot" => self.see(args),
+            "do" => self.batch(args),
             "wait" => {
                 let s = args["seconds"].as_f64().unwrap_or(1.5).clamp(0.1, 20.0);
                 sleep(Duration::from_secs_f64(s));
@@ -475,13 +648,21 @@ pub fn demo_shot(tag: &str) {
     }
 }
 
+/// The words the agent reads, for the computer it runs on: on the mac, cmd shortcuts, Spotlight, macOS.
+fn here(s: &str) -> String {
+    if !cfg!(target_os = "macos") { return s.to_string() }
+    s.replace("this Windows computer", "this Mac").replace("Windows UI Automation", "macOS Accessibility").replace("from Windows itself", "from macOS itself (Accessibility)").replace("Windows itself", "macOS itself")
+        .replace("so Windows lists almost nothing", "so macOS lists almost nothing").replace("Windows did not let me", "macOS did not let me").replace("Windows often keeps", "macOS often keeps")
+        .replace("ctrl+shift+t", "cmd+shift+t").replace("ctrl+s", "cmd+s").replace("ctrl+l", "cmd+l").replace("ctrl+c", "cmd+c").replace("ctrl+v", "cmd+v").replace("ctrl+a", "cmd+a").replace("ctrl+z", "cmd+z")
+        .replace("alt+f4", "cmd+q").replace("win+r", "cmd+space").replace("ms-settings:", "x-apple.systempreferences:").replace("searched in Start", "searched with Spotlight").replace("in Start", "in Spotlight")
+}
 fn text(s: String) -> Value { json!({ "content": [{ "type": "text", "text": s }] }) }
 
 fn tools() -> Value {
     let id = json!({ "type": "integer", "description": "Element number from the list" });
     json!([
-        { "name": "look", "description": "Read the window in front as a numbered list of elements. Call this first, and whenever you are unsure what is on screen.",
-          "inputSchema": { "type": "object", "properties": { "window": { "type": "string", "description": "Optional: bring this window to the front first (w2, or part of its title)" } } } },
+        { "name": "look", "description": LOOK,
+          "inputSchema": { "type": "object", "properties": { "all": { "type": "boolean" }, "find": { "type": "string", "description": "Words of the element you are looking for, e.g. 'Pricing' or 'Save'" }, "window": { "type": "string", "description": "Optional: bring this window to the front first (w2, or part of its title)" } } } },
         { "name": "click", "description": "Click an element by its number. Answers with what changed. x and y are only for spots in the last screenshot.",
           "inputSchema": { "type": "object", "properties": { "id": id, "button": { "type": "string", "enum": ["left", "right", "middle"] }, "double": { "type": "boolean" }, "x": { "type": "number" }, "y": { "type": "number" } } } },
         { "name": "type", "description": "Type text. With id, clicks that field first. clear replaces what is in it; enter presses Enter after. Without id the text goes to the window in front; in apps that type into the panel under the mouse (Blender), give x and y from the last screenshot.",
@@ -501,8 +682,10 @@ fn tools() -> Value {
           "inputSchema": { "type": "object", "properties": { "id": id, "max_chars": { "type": "integer" } }, "required": ["id"] } },
         { "name": "see", "description": "Look at the screen when the list lacks what you need (a canvas, a video, an image, unlabeled icons). Ask a precise question. When the user chose an image model in Dispatch, that model looks and you get its text answer with x,y spots to click; otherwise you get the picture. With id, only that element (much cheaper). screen=true for all monitors.",
           "inputSchema": { "type": "object", "properties": { "question": { "type": "string", "description": "What you need to know, e.g. 'Where is the play button?'" }, "id": id, "screen": { "type": "boolean" } }, "required": ["question"] } },
-        { "name": "task", "description": "Hand a whole computer job to Bellyflop's helper agent (a cheaper model the user chose) and get its short report. Describe the goal and what to report back. Only works when the user set Bellyflop to use a helper; otherwise do the steps yourself.",
+        { "name": "task", "description": "Hand a whole computer job to Bellyflop's helper agent (a cheaper model the user chose) and get its short report. Describe the goal and what to report back. When the user set Bellyflop to use a helper, use this with the whole job in one message instead of doing the steps; otherwise do the steps yourself.",
           "inputSchema": { "type": "object", "properties": { "task": { "type": "string", "description": "The whole job, e.g. 'Open Notepad in a new tab, type the poem below, save it as poem.txt on the Desktop, report the path.'" } }, "required": ["task"] } },
+        { "name": "do", "description": "Run several steps in one call when you already know them, e.g. click a field, type, press enter. Much faster than one call per step. Each step is {\"tool\": click|type|key|scroll|drag|focus|open|wait, ...that tool's own fields}. Ids come from the list you last read. Stops at the first step that fails; answers once with what changed.",
+          "inputSchema": { "type": "object", "properties": { "steps": { "type": "array", "items": { "type": "object", "properties": { "tool": { "type": "string", "enum": ["click", "type", "key", "scroll", "drag", "focus", "open", "wait"] } }, "required": ["tool"] } } }, "required": ["steps"] } },
         { "name": "wait", "description": "Wait for something to load, then answer with what changed.",
           "inputSchema": { "type": "object", "properties": { "seconds": { "type": "number" } } } }
     ])
@@ -524,11 +707,11 @@ fn serve() {
                 "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": "bellyflop", "version": VERSION },
-                "instructions": INSTRUCTIONS } }),
+                "instructions": here(INSTRUCTIONS) + if cfg!(target_os = "macos") { "\nOn this Mac, app shortcuts use cmd (cmd+s, cmd+w, cmd+q, cmd+tab); ctrl is Control and alt is Option." } else { "" } } }),
             "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
             "tools/list" => {
                 // the helper agent's own Bellyflop does the steps itself and never sees task
-                let mut list = tools();
+                let mut list: Value = serde_json::from_str(&here(&tools().to_string())).unwrap_or_else(|_| tools());
                 if settings::inner() { if let Some(a) = list.as_array_mut() { a.retain(|t| t["name"] != "task"); } }
                 json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": list } })
             }
@@ -573,6 +756,9 @@ fn live(mut result: Value) -> Value {
     result
 }
 
+#[cfg(target_os = "macos")]
+fn init() { mac::init(); input::now_ms(); }
+#[cfg(windows)]
 fn init() {
     unsafe {
         let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -583,6 +769,12 @@ fn init() {
 }
 
 fn main() {
+    // on the mac the on-screen layers live on the main thread, so the work runs beside the app's run loop
+    #[cfg(target_os = "macos")] mac::with_app(run);
+    #[cfg(windows)] run();
+}
+
+fn run() {
     init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(|s| s.as_str()) {
@@ -597,22 +789,82 @@ fn main() {
                 Err(e) => { eprintln!("{e}"); std::process::exit(1); }
             }
         }
+        // Training data for screen element detectors (the goggles repo): the window in front as a picture plus a box
+        // for every clickable thing Windows reports in it, appended to <dir>/boxes.jsonl.
+        Some("dump") => {
+            let dir = std::path::PathBuf::from(args.get(1).cloned().unwrap_or_else(|| ".".into()));
+            let _ = std::fs::create_dir_all(dir.join("images"));
+            let mut a = Agent::new().unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
+            if let Err(e) = a.observe(true, false) { eprintln!("{e}"); std::process::exit(1); }
+            let fg = win::rect(win::foreground());
+            let snap = a.last.take().unwrap();
+            let mut items = Vec::new();
+            for n in &snap.nodes {
+                if n.ocr { continue; } // read from the picture: a model must not learn from its own answers
+                let r = n.rect;
+                let (x0, y0, x1, y1) = (r.left.max(fg.left), r.top.max(fg.top), r.right.min(fg.right), r.bottom.min(fg.bottom));
+                let (w, h) = (x1 - x0, y1 - y0);
+                if w < 6 || h < 6 || w > (fg.right - fg.left) * 9 / 10 || h > (fg.bottom - fg.top) * 6 / 10 { continue; }
+                let kind = n.line.split_whitespace().next().unwrap_or("");
+                let named = n.line.contains('"');
+                let cls = match kind {
+                    "button" | "splitbutton" | "menuitem" | "tab" | "item" | "treeitem" => if (w <= 48 && h <= 48) || !named { "icon" } else { "button" },
+                    "link" => "link",
+                    "edit" | "combobox" | "spinner" => "input",
+                    "checkbox" | "radio" => "toggle",
+                    _ => continue,
+                };
+                let c = POINT { x: (x0 + x1) / 2, y: (y0 + y1) / 2 };
+                if !matches!(a.uia.hits(n, c), Ok(None) | Err(_)) { continue; }
+                items.push(serde_json::json!({ "cls": cls, "box": [x0 - fg.left, y0 - fg.top, w, h] }));
+            }
+            if items.len() < 4 { eprintln!("only {} clickable things, skipped", items.len()); return; }
+            let (png, w, h) = win::capture(fg, 4096).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
+            let name = format!("win-{}.png", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+            std::fs::write(dir.join("images").join(&name), png).ok();
+            let row = serde_json::json!({ "image": name, "width": w, "height": h, "app": snap.header, "items": items });
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("boxes.jsonl")).unwrap();
+            writeln!(f, "{row}").ok();
+            println!("{} clickable things -> {name}", items.len());
+        }
+        // What goggles finds in a PNG, as JSON (for checking it against the goggles repo's own scores).
+        Some("goggles") => {
+            let mode = match args.get(2).map(|s| s.as_str()) { Some("cpu") => settings::Goggles::Cpu, Some("gpu") => settings::Goggles::Gpu, _ => settings::Goggles::Auto };
+            let mut finder = goggles::Finder::default();
+            for file in args.get(1).map(|s| s.split(';')).into_iter().flatten() {
+                let img = match image::open(file) { Ok(i) => i.to_rgba8(), Err(e) => { eprintln!("{file}: {e}"); std::process::exit(1) } };
+                let (w, h) = img.dimensions();
+                let mut px = img.into_raw();
+                for p in px.chunks_exact_mut(4) { p.swap(0, 2); }
+                let t = Instant::now();
+                match finder.find(&px, w, h, mode) {
+                    Ok(f) => {
+                        let ms = t.elapsed().as_millis();
+                        let boxes: Vec<Value> = f.iter().map(|b| json!([goggles::KINDS[b.kind], b.score, b.l, b.t, b.r, b.b])).collect();
+                        println!("{}", json!({ "image": file, "ms": ms, "gpu": finder.on_gpu(), "boxes": boxes }));
+                    }
+                    Err(e) => { eprintln!("goggles: {e}"); std::process::exit(1); }
+                }
+            }
+        }
         // Push to talk for Dispatch's live mode: prints "down" and "up" as the key (a virtual-key code) is held and let go.
         Some("hold") => {
             let vk = args.get(1).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0xA3);
             let mut was = false;
             let mut out = std::io::stdout();
             loop {
-                let down = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk) } as u16 & 0x8000 != 0;
+                let down = input::held(vk);
                 if down != was { was = down; if writeln!(out, "{}", if down { "down" } else { "up" }).and_then(|_| out.flush()).is_err() { break; } }
                 sleep(Duration::from_millis(15));
             }
         }
         // Renders the on-screen layers through a short scripted job into BELLYFLOP_OVERLAY_DUMP (for checking the design).
         Some("overlay-demo") => {
-            let Ok(dir) = std::env::var("BELLYFLOP_OVERLAY_DUMP") else { eprintln!("set BELLYFLOP_OVERLAY_DUMP"); return };
+            let dir = std::env::var("BELLYFLOP_OVERLAY_DUMP").unwrap_or_default(); // without it the layers show on screen
             let snap = |tag: &str| { for n in ["chip", "frame", "label", "ring"] { let _ = std::fs::copy(format!("{dir}/{n}.png"), format!("{dir}/{tag}-{n}.png")); let _ = std::fs::remove_file(format!("{dir}/{n}.png")); } };
             overlay::start();
+            settings::claim_screen();
             overlay::ACTING.store(true, Ordering::SeqCst);
             overlay::status("Clicking \u{201c}Kerem\u{201d} in PeachCord");
             overlay::target(RECT { left: 600, top: 400, right: 860, bottom: 444 }, "Kerem");
@@ -639,6 +891,7 @@ mod tests {
         assert_eq!(label_of("edit #searchBox"), "edit");
     }
 
+    #[cfg(windows)]
     #[test]
     fn shortcuts_parse_to_virtual_keys() {
         assert_eq!(input::parse_combo("ctrl+s").unwrap(), vec![0x11, 0x53]);

@@ -260,6 +260,12 @@ fn press(vk: u16, up: bool) -> INPUT {
     key_input(vk, scan, f)
 }
 
+/// Keys the tools press themselves: select all, delete, enter, and the search that finds an app (Start).
+pub const SELECT_ALL: &[u16] = &[0x11, 0x41]; pub const DELETE: &[u16] = &[0x2E]; pub const ENTER: &[u16] = &[0x0D]; pub const SEARCH: &[u16] = &[0x5B];
+
+/// True while the key (a virtual-key code) is held down.
+pub fn held(vk: i32) -> bool { (unsafe { GetAsyncKeyState(vk) } as u16) & 0x8000 != 0 }
+
 pub fn tap(vk: u16, _hold: bool) { send(&[press(vk, false)]); sleep(Duration::from_millis(30)); send(&[press(vk, true)]); }
 
 /// "ctrl+shift+s", "enter", "alt+f4", "win+r", "down"
@@ -268,7 +274,9 @@ pub fn parse_combo(s: &str) -> Result<Vec<u16>, String> {
 }
 
 fn vk_of(k: &str) -> Option<u16> {
-    let l = k.to_lowercase();
+    // "page_down", "Page Down", "arrow-left" and "pagedown" all name the same key
+    let mut l: String = k.to_lowercase().chars().filter(|c| !matches!(c, '_' | '-' | ' ')).collect();
+    if l.len() > 5 { if let Some(r) = l.strip_prefix("arrow") { l = r.to_string(); } }
     let v = match l.as_str() {
         "ctrl" | "control" => VK_CONTROL, "shift" => VK_SHIFT, "alt" => VK_MENU, "win" | "windows" | "meta" | "cmd" | "super" => VK_LWIN,
         "enter" | "return" => VK_RETURN, "esc" | "escape" => VK_ESCAPE, "tab" => VK_TAB, "space" => VK_SPACE,

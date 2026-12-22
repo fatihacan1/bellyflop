@@ -10,6 +10,15 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
+/// Where goggles (the model that finds controls in windows that draw themselves) runs. Auto: the graphics card when it
+/// can, else the processor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Goggles { Off, Auto, Gpu, Cpu }
+
+fn goggles(v: &str) -> Goggles {
+    match v { "auto" => Goggles::Auto, "gpu" => Goggles::Gpu, "cpu" => Goggles::Cpu, _ => Goggles::Off }
+}
+
 #[derive(Clone, Copy)]
 pub struct Settings {
     /// Draw Bellyflop's own pointer (true) or move yours.
@@ -26,17 +35,20 @@ pub struct Settings {
     pub helper: bool,
     /// When the user touches the mouse or keyboard during a job: 0 pause until they let go, 1 keep going, 2 stop.
     pub touch: u8,
+    /// the key held to talk in live mode (a virtual-key code): holding it is not taking the controls back
+    pub talk_key: u32,
     /// The image model is one of the user's own providers (an API that may shrink big pictures): send it a small one.
     pub vision_small: bool,
+    pub goggles: Goggles,
 }
 
 impl Default for Settings {
-    fn default() -> Self { Settings { own_pointer: true, pace: 1.0, typing_ms: 14, vision: false, pictures_to_agent: false, helper: false, touch: 0, vision_small: true } }
+    fn default() -> Self { Settings { own_pointer: true, pace: 1.0, typing_ms: 14, vision: false, pictures_to_agent: false, helper: false, touch: 0, vision_small: true, talk_key: 0xA3, goggles: Goggles::Off } }
 }
 
 fn file() -> PathBuf {
     if let Ok(p) = std::env::var("DISPATCH_BELLYFLOP_SETTINGS") { return PathBuf::from(p); }
-    let home = std::env::var("DISPATCH_HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default();
+    let home = std::env::var("DISPATCH_HOME").or_else(|_| std::env::var("USERPROFILE")).or_else(|_| std::env::var("HOME")).unwrap_or_default();
     PathBuf::from(home).join(".dispatch").join("bellyflop.json")
 }
 
@@ -56,7 +68,9 @@ pub fn get() -> Settings {
         pictures_to_agent: v["pictures"].as_str() == Some("agent"),
         helper: v["driver"].as_str() == Some("helper"),
         touch: match v["touch"].as_str() { Some("keep") => 1, Some("stop") => 2, _ => 0 },
+        talk_key: v["talkKey"].as_str().and_then(|k| u32::from_str_radix(k.trim_start_matches("0x"), 16).ok()).unwrap_or(0xA3),
         vision_small: !matches!(v["visionProvider"].as_str(), Some("claude") | Some("codex")),
+        goggles: goggles(v["goggles"].as_str().unwrap_or("")),
     };
     *c = Some((modified, s));
     env_overrides(s)
@@ -64,6 +78,7 @@ pub fn get() -> Settings {
 
 fn env_overrides(mut s: Settings) -> Settings {
     if let Ok(v) = std::env::var("BELLYFLOP_CURSOR") { s.own_pointer = v != "real"; }
+    if let Ok(v) = std::env::var("BELLYFLOP_GOGGLES") { s.goggles = goggles(&v); }
     if inner() { s.helper = false; }
     s
 }
@@ -111,7 +126,7 @@ fn post(route: &str, body: &str, timeout_s: u64) -> Result<Value, String> {
 
 // Live mode: Dispatch drops what the user says into an inbox next to the settings; every step reads it, so the agent
 // hears a new wish without stopping. Bellyflop also leaves what it is doing beside it for Dispatch's top strip.
-fn beside(name: &str) -> PathBuf { file().with_file_name(name) }
+pub fn beside(name: &str) -> PathBuf { file().with_file_name(name) }
 
 /// What the user said since the last step, taken out of the inbox. "[stop]" on a line of its own means stop.
 pub fn inbox() -> Option<String> {
@@ -143,13 +158,16 @@ pub fn live_strip_on() -> bool {
 // time, and the process that acted last owns the on-screen layer: the others keep quiet until they act again.
 
 /// Held while a step runs; dropped when it ends.
+#[cfg(windows)]
 pub struct ScreenLock(windows::Win32::Foundation::HANDLE);
+#[cfg(windows)]
 impl Drop for ScreenLock {
     fn drop(&mut self) {
         unsafe { let _ = windows::Win32::System::Threading::ReleaseMutex(self.0); let _ = windows::Win32::Foundation::CloseHandle(self.0); }
     }
 }
 /// Waits up to `wait` for the other Bellyflops to finish their step.
+#[cfg(windows)]
 pub fn lock_screen(wait: std::time::Duration) -> Option<ScreenLock> {
     use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
     use windows::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0};
@@ -157,6 +175,34 @@ pub fn lock_screen(wait: std::time::Duration) -> Option<ScreenLock> {
         let h = CreateMutexW(None, false, windows::core::w!("Local\\BellyflopScreen")).ok()?;
         let r = WaitForSingleObject(h, wait.as_millis() as u32);
         if r == WAIT_OBJECT_0 || r == WAIT_ABANDONED { Some(ScreenLock(h)) } else { let _ = windows::Win32::Foundation::CloseHandle(h); None }
+    }
+}
+/// On the mac: an advisory lock on a file next to the settings (flock). Like the Windows mutex, the thread that
+/// holds it may take it again (a step inside a do); other threads and processes wait; the last drop lets it go.
+#[cfg(target_os = "macos")]
+pub struct ScreenLock(());
+#[cfg(target_os = "macos")]
+static HELD_LOCK: std::sync::Mutex<(usize, Option<std::fs::File>, Option<std::thread::ThreadId>)> = std::sync::Mutex::new((0, None, None));
+#[cfg(target_os = "macos")]
+impl Drop for ScreenLock { fn drop(&mut self) { if let Ok(mut g) = HELD_LOCK.lock() { g.0 = g.0.saturating_sub(1); if g.0 == 0 { *g = (0, None, None); } } } }
+#[cfg(target_os = "macos")]
+pub fn lock_screen(wait: std::time::Duration) -> Option<ScreenLock> {
+    use std::os::fd::AsRawFd as _;
+    let me = std::thread::current().id();
+    let t = std::time::Instant::now();
+    let path = beside("bellyflop-screen.lock");
+    if let Some(d) = path.parent() { let _ = std::fs::create_dir_all(d); }
+    loop {
+        {
+            let mut g = HELD_LOCK.lock().ok()?;
+            if g.0 > 0 && g.2 == Some(me) { g.0 += 1; return Some(ScreenLock(())) }
+            if g.0 == 0 {
+                let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).ok()?;
+                if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 { *g = (1, Some(f), Some(me)); return Some(ScreenLock(())) }
+            }
+        }
+        if t.elapsed() >= wait { return None }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
 /// This process acted last: its layer is the one on screen.
