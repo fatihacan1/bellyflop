@@ -6,9 +6,9 @@
 
 <p align="center">A tool of <a href="https://github.com/fatihacan1/dispatch-app">Dispatch</a> · Windows · Rust · MCP</p>
 
-[![Two spoken wishes: Bellyflop fills in an order form, then adds a monkey in Blender, where goggles finds the buttons](assets/demo.gif)](https://github.com/fatihacan1/bellyflop/blob/main/assets/demo.mp4)
+[![Two spoken wishes: Bellyflop fills in an order form, then adds a monkey in Blender, where goggles finds the buttons](assets/demo.gif)](https://cdn.jsdelivr.net/gh/fatihacan1/bellyflop@899c42ca2261/assets/demo.mp4)
 
-<p align="center"><b><a href="https://github.com/fatihacan1/bellyflop/blob/main/assets/demo.mp4">Watch it with sound</a></b><br><sub>Say it, and it does it. The boxes in Blender are what goggles found. The clicking parts play at about twice the speed; the times on the left are the measured ones.</sub></p>
+<p align="center"><b><a href="https://cdn.jsdelivr.net/gh/fatihacan1/bellyflop@899c42ca2261/assets/demo.mp4">Watch it with sound</a></b><br><sub>Say it, and it does it. The boxes in Blender are what goggles found. The clicking parts play at about twice the speed; the times on the left are the measured ones.</sub></p>
 
 Bellyflop is a small MCP server (one 1 MB exe) that lets an agent use a Windows computer: open apps, click, type, read windows. Most computer-use agents send the model a screenshot at every step, and a 30-step job burns hundreds of thousands of tokens. Bellyflop reads the window in front through Windows UI Automation and gives the model a short numbered list instead:
 
